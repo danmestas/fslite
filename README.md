@@ -1,3 +1,5 @@
+<img src="docs/icon-192.png" alt="fslite" width="72" height="72" />
+
 # fslite
 
 Mount a [Fossil](https://fossil-scm.org/) repository as an ordinary folder. People who have never heard of version control open it, edit documents, and save — and every save lands as a real Fossil check-in.
