@@ -27,6 +27,7 @@ type runMountArgs struct {
 	NoMount    bool
 	VolumeName string // empty → use the agent name
 	AutoCommit time.Duration
+	Fast       bool
 	Verbose    bool
 	OnExit     func() // optional callback fired after shutdown (e.g. cleanup of seed dir)
 }
@@ -54,6 +55,9 @@ func runServeAndMount(args runMountArgs) error {
 	}
 	if args.AutoCommit > 0 {
 		serveArgs = append(serveArgs, "--auto-commit", args.AutoCommit.String())
+	}
+	if args.Fast {
+		serveArgs = append(serveArgs, "--fast")
 	}
 	if args.Verbose {
 		serveArgs = append(serveArgs, "--verbose")
