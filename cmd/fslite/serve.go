@@ -34,6 +34,7 @@ type serveCmd struct {
 	HTTPAddr    string        `name:"http" env:"HTTP_ADDR" default:"0.0.0.0:8080" help:"WebDAV bind address."`
 	NoNATS      bool          `name:"no-nats" env:"FSLITE_NO_NATS" help:"Local-only mode. Skip all NATS wiring even if NATS_URL is set; cross-agent sync + locks are disabled."`
 	AutoCommit  time.Duration `name:"auto-commit" env:"FSLITE_AUTO_COMMIT" help:"Debounced auto-commit window. e.g. 10s. Default 0 = manual commits only. Each overlay write resets the timer; when it elapses, the overlay drains into a new check-in with a generated message."`
+	Fast        bool          `name:"fast" env:"FSLITE_FAST" help:"Enable FAST (Fossilized AST) projection: mount FAST leaf directories as flat files over WebDAV."`
 	Verbose     bool          `name:"verbose" env:"FSLITE_VERBOSE" help:"Log every incoming WebDAV request (method, path, headers)."`
 }
 
@@ -57,6 +58,7 @@ func (s *serveCmd) Run() error {
 		EnableWrites: true,
 		User:         s.AgentID,
 		AutoCommit:   s.AutoCommit,
+		Fast:         s.Fast,
 	}
 
 	mode := "local-only"
@@ -179,7 +181,7 @@ func (s *serveCmd) Run() error {
 	defer removeState(s.AgentID)
 
 	go func() {
-		log.Printf("fslite: agent=%s mode=%s url=http://%s", s.AgentID, mode, s.HTTPAddr)
+		log.Printf("fslite: agent=%s mode=%s fast=%t url=http://%s", s.AgentID, mode, s.Fast, s.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}

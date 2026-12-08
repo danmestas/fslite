@@ -13,7 +13,7 @@ build:
 	go build -buildvcs=false -o $(BINARY) ./cmd/fslite
 
 test:
-	go test -buildvcs=false ./engine/... ./vfs/...
+	go test -buildvcs=false ./engine/... ./internal/... ./vfs/...
 
 tidy:
 	go mod tidy

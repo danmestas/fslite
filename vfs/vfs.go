@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/danmestas/fslite/engine"
+	"github.com/danmestas/fslite/internal/fastproj"
 )
 
 // Config opens a VFS instance at a specific checkin of a Fossil repository.
@@ -65,6 +66,11 @@ type Config struct {
 	// keyed by artifact hash so it survives commits, pulls and renames.
 	// 0 means DefaultCacheBytes (64 MiB); a negative value disables it.
 	CacheBytes int64
+	// Fast enables opt-in FAST (Fossilized AST) projection mode. When true,
+	// FAST file directories (containing `_meta` + declaration leaves) are
+	// presented as ordinary flat files on read and resplit back into FAST
+	// leaves on write using LCS-aligned fractional keys. Default false.
+	Fast bool
 }
 
 // VFS implements fs.FS, fs.ReadDirFS, and fs.StatFS over a Fossil checkin,
@@ -76,8 +82,11 @@ type VFS struct {
 	user    string
 	modTime time.Time
 
-	enableWrites bool
-	ignore       *ignoreMatcher
+	enableWrites    bool
+	fast            bool
+	ignore          *ignoreMatcher
+	fastMetaMu      sync.Mutex
+	removedFastMeta map[string][]byte
 
 	// manifestFiles is the immutable snapshot of the checkin's tree at
 	// construction. The view tree is rebuilt from this + overlay on writes.
@@ -155,6 +164,7 @@ func New(cfg Config) (*VFS, error) {
 		user:          user,
 		modTime:       time.Now(),
 		enableWrites:  cfg.EnableWrites,
+		fast:          cfg.Fast,
 		ignore:        resolveIgnore(eng, cfg.IgnoreGlob),
 		manifestFiles: files,
 		overlay:       map[string]*overlayEntry{},
@@ -309,6 +319,14 @@ func (v *VFS) Open(name string) (fs.File, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
+	if v.fast {
+		if v.hasFastAncestor(name) {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+		}
+		if n := v.lookup(name); v.isFastDir(name, n) {
+			return v.openFastFile(name, n)
+		}
+	}
 	if e, ok := v.overlayLookup(name); ok && e.deleted {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
@@ -329,11 +347,14 @@ func (v *VFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
 	}
+	if v.fast && v.hasFastAncestor(name) {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+	}
 	n := v.lookup(name)
 	if n == nil {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
-	if !n.isDir {
+	if !n.isDir || v.isFastDir(name, n) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: errors.New("not a directory")}
 	}
 	return v.dirEntries(name, n), nil
@@ -342,6 +363,18 @@ func (v *VFS) ReadDir(name string) ([]fs.DirEntry, error) {
 func (v *VFS) Stat(name string) (fs.FileInfo, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrInvalid}
+	}
+	if v.fast {
+		if v.hasFastAncestor(name) {
+			return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+		}
+		if n := v.lookup(name); v.isFastDir(name, n) {
+			fi, err := v.fastFileInfo(name, n)
+			if err != nil {
+				return nil, &fs.PathError{Op: "stat", Path: name, Err: err}
+			}
+			return fi, nil
+		}
 	}
 	if e, ok := v.overlayLookup(name); ok && e.deleted {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
@@ -384,7 +417,38 @@ func (v *VFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error)
 		return nil, &fs.PathError{Op: "openfile", Path: name, Err: errReadOnly}
 	}
 
-	existing, hasExisting := v.readExisting(name)
+	var existing []byte
+	var hasExisting bool
+	var fastWrite bool
+	if v.fast {
+		if v.hasFastAncestor(name) {
+			return nil, &fs.PathError{Op: "openfile", Path: name, Err: fs.ErrNotExist}
+		}
+		if fastproj.IsHeaderRO(name) {
+			return nil, &fs.PathError{Op: "openfile", Path: name, Err: fs.ErrPermission}
+		}
+		n := v.lookup(name)
+		if v.isFastDir(name, n) {
+			hasExisting = true
+			fastWrite = true
+			if (flag & os.O_TRUNC) == 0 {
+				data, _, _, err := v.readFastFile(name, n)
+				if err != nil {
+					return nil, &fs.PathError{Op: "openfile", Path: name, Err: err}
+				}
+				existing = data
+			}
+		} else if n != nil && n.isDir {
+			return nil, &fs.PathError{Op: "openfile", Path: name, Err: errIsDir}
+		} else {
+			existing, hasExisting = v.readExisting(name)
+			if !hasExisting {
+				fastWrite = v.shouldSplitNewFile(name)
+			}
+		}
+	} else {
+		existing, hasExisting = v.readExisting(name)
+	}
 	created := !hasExisting
 	if created && (flag&os.O_CREATE) == 0 {
 		return nil, &fs.PathError{Op: "openfile", Path: name, Err: fs.ErrNotExist}
@@ -408,13 +472,14 @@ func (v *VFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error)
 	truncated := hasExisting && flag&os.O_TRUNC != 0
 
 	return &vfsWriteFile{
-		v:      v,
-		name:   name,
-		perm:   permStr,
-		buf:    buf,
-		offset: int64(len(buf)),
-		append: flag&os.O_APPEND != 0,
-		dirty:  created || truncated,
+		v:         v,
+		name:      name,
+		perm:      permStr,
+		buf:       buf,
+		offset:    int64(len(buf)),
+		append:    flag&os.O_APPEND != 0,
+		dirty:     created || truncated,
+		fastWrite: fastWrite,
 	}, nil
 }
 
@@ -426,6 +491,20 @@ func (v *VFS) Remove(name string) error {
 	}
 	if !fs.ValidPath(name) {
 		return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrInvalid}
+	}
+	if v.fast {
+		if v.hasFastAncestor(name) {
+			return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrNotExist}
+		}
+		if fastproj.IsHeaderRO(name) {
+			return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrPermission}
+		}
+		if n := v.lookup(name); v.isFastDir(name, n) {
+			if err := v.removeFastDir(name, n); err != nil {
+				return &fs.PathError{Op: "remove", Path: name, Err: err}
+			}
+			return nil
+		}
 	}
 	// Verify the path exists either in overlay (non-deleted) or in tree.
 	if e, ok := v.overlayLookup(name); ok && e.deleted {
@@ -456,6 +535,9 @@ func (v *VFS) Rename(oldPath, newPath string) error {
 	if !fs.ValidPath(oldPath) || !fs.ValidPath(newPath) {
 		return &fs.PathError{Op: "rename", Path: oldPath, Err: fs.ErrInvalid}
 	}
+	if v.fast {
+		return v.renameFast(oldPath, newPath)
+	}
 	// Read source content + perm.
 	content, perm, err := v.readWithPerm(oldPath)
 	if err != nil {
@@ -485,6 +567,14 @@ func (v *VFS) Mkdir(name string, _ fs.FileMode) error {
 	}
 	if name == "." {
 		return nil
+	}
+	if v.fast {
+		if v.hasFastAncestor(name) {
+			return &fs.PathError{Op: "mkdir", Path: name, Err: fs.ErrExist}
+		}
+		if v.isFastDir(name, v.lookup(name)) {
+			return &fs.PathError{Op: "mkdir", Path: name, Err: fs.ErrExist}
+		}
 	}
 	if e, ok := v.overlayLookup(name); ok && !e.deleted {
 		return &fs.PathError{Op: "mkdir", Path: name, Err: fs.ErrExist}
@@ -558,6 +648,7 @@ func (v *VFS) Commit(message string) (CheckinID, error) {
 	v.modTime = time.Now()
 	v.view = buildTree(files)
 	v.viewMu.Unlock()
+	v.clearRemovedFastMeta()
 
 	ck := CheckinID{RID: rid, UUID: uuid}
 	if v.sync != nil {
@@ -849,12 +940,14 @@ func (v *VFS) dirEntries(dirPath string, n *node) []fs.DirEntry {
 		if dirPath != "." {
 			childPath = path.Join(dirPath, name)
 		}
+		isFast := v.isFastDir(childPath, child)
 		out = append(out, &dirEntry{
-			name:  name,
-			isDir: child.isDir,
-			vfs:   v,
-			path:  childPath,
-			node:  child,
+			name:    name,
+			isDir:   child.isDir && !isFast,
+			fastDir: isFast,
+			vfs:     v,
+			path:    childPath,
+			node:    child,
 		})
 	}
 	return out
@@ -864,6 +957,9 @@ func (v *VFS) manifestFileInfo(filePath string, n *node, size int64) fs.FileInfo
 	mode := fs.FileMode(0644)
 	if n.perm == "x" {
 		mode = 0755
+	}
+	if v.fast && fastproj.IsHeaderRO(filePath) {
+		mode = 0444
 	}
 	return &fileInfo{
 		name:    path.Base(filePath),
@@ -877,6 +973,9 @@ func (v *VFS) fileInfoForOverlay(filePath string, e *overlayEntry) fs.FileInfo {
 	mode := fs.FileMode(0644)
 	if e.perm == "x" {
 		mode = 0755
+	}
+	if v.fast && fastproj.IsHeaderRO(filePath) {
+		mode = 0444
 	}
 	return &fileInfo{
 		name:    path.Base(filePath),
@@ -993,14 +1092,15 @@ func (f *vfsFile) Close() error {
 // vfsWriteFile is a writable handle. Writes accumulate in buf; the buf
 // is flushed to the overlay on Close.
 type vfsWriteFile struct {
-	v      *VFS
-	name   string
-	perm   string
-	buf    []byte
-	offset int64
-	append bool
-	dirty  bool
-	closed bool
+	v         *VFS
+	name      string
+	perm      string
+	buf       []byte
+	offset    int64
+	append    bool
+	dirty     bool
+	fastWrite bool
+	closed    bool
 }
 
 func (f *vfsWriteFile) Stat() (fs.FileInfo, error) {
@@ -1072,10 +1172,16 @@ func (f *vfsWriteFile) Close() error {
 	}
 	f.closed = true
 	if f.dirty {
-		if err := f.v.overlayPutContent(f.name, f.buf, f.perm, time.Now().Unix()); err != nil {
-			return err
+		if f.fastWrite {
+			if err := f.v.writeFastFile(f.name, f.buf, f.perm, nil); err != nil {
+				return err
+			}
+		} else {
+			if err := f.v.overlayPutContent(f.name, f.buf, f.perm, time.Now().Unix()); err != nil {
+				return err
+			}
+			f.v.rebuildView()
 		}
-		f.v.rebuildView()
 	}
 	f.buf = nil
 	return nil
@@ -1130,11 +1236,12 @@ func (d *vfsDir) Close() error {
 
 // dirEntry implements fs.DirEntry; Info is lazy (size requires a content read).
 type dirEntry struct {
-	name  string
-	isDir bool
-	vfs   *VFS
-	path  string
-	node  *node
+	name    string
+	isDir   bool
+	fastDir bool
+	vfs     *VFS
+	path    string
+	node    *node
 }
 
 func (e *dirEntry) Name() string { return e.name }
@@ -1146,6 +1253,9 @@ func (e *dirEntry) Type() fs.FileMode {
 	return 0
 }
 func (e *dirEntry) Info() (fs.FileInfo, error) {
+	if e.fastDir {
+		return e.vfs.fastFileInfo(e.path, e.node)
+	}
 	if e.isDir {
 		return e.vfs.dirInfo(e.path, e.node), nil
 	}

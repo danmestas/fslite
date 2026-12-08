@@ -41,6 +41,7 @@ type mcpCmd struct {
 	Version    string        `name:"version" default:"tip" help:"Checkin to mount initially (tip / trunk / branch / UUID)."`
 	NoNATS     bool          `name:"no-nats" env:"FSLITE_NO_NATS" default:"true" help:"Local-only mode (skip NATS even if NATS_URL is set)."`
 	AutoCommit time.Duration `name:"auto-commit" env:"FSLITE_AUTO_COMMIT" help:"Debounced auto-commit window. e.g. 10s. Default 0 = agent calls commit() explicitly."`
+	Fast       bool          `name:"fast" env:"FSLITE_FAST" help:"Enable FAST (Fossilized AST) projection: expose FAST leaf directories as flat files."`
 }
 
 func (m *mcpCmd) Run() error {
@@ -58,6 +59,7 @@ func (m *mcpCmd) Run() error {
 		User:         m.User,
 		NoNATS:       m.NoNATS,
 		AutoCommit:   m.AutoCommit,
+		Fast:         m.Fast,
 	})
 	if err != nil {
 		return fmt.Errorf("vfs.New: %w", err)

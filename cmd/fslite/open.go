@@ -18,6 +18,7 @@ type openCmd struct {
 	RandomName bool          `name:"random-name" help:"Generate a random electric-hyena-style agent name."`
 	NoMount    bool          `name:"no-mount" help:"Don't auto-mount in Finder (macOS); just run the daemon."`
 	AutoCommit time.Duration `name:"auto-commit" help:"Debounced auto-commit window. e.g. 10s. Default 0 = manual commits only."`
+	Fast       bool          `name:"fast" env:"FSLITE_FAST" help:"Enable FAST (Fossilized AST) projection: mount FAST leaf directories as flat files."`
 	Verbose    bool          `name:"verbose" help:"Log every incoming WebDAV request."`
 }
 
@@ -37,6 +38,7 @@ func (o *openCmd) Run() error {
 		RandomName: o.RandomName,
 		AutoCommit: o.AutoCommit,
 		NoMount:    o.NoMount,
+		Fast:       o.Fast,
 		Verbose:    o.Verbose,
 	})
 }

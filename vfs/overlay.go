@@ -111,6 +111,22 @@ func (v *VFS) overlayMarkDeleted(filePath string, mtime int64) error {
 	return nil
 }
 
+// overlayDropRow deletes a single path from workspace_overlay, letting the
+// committed manifest entry (if any) show through unchanged.
+func (v *VFS) overlayDropRow(filePath string) error {
+	if !v.enableWrites {
+		return errReadOnly
+	}
+	db := v.eng.Repo().DB()
+	if _, err := db.Exec(`DELETE FROM workspace_overlay WHERE path = ?`, filePath); err != nil {
+		return fmt.Errorf("overlay drop: %w", err)
+	}
+	v.overlayMu.Lock()
+	delete(v.overlay, filePath)
+	v.overlayMu.Unlock()
+	return nil
+}
+
 // overlayClearSnapshot drops the overlay rows a commit drained: each entry
 // of snap, only while it is unchanged. A write that landed after the
 // snapshot was not committed and must survive; clearing the whole table
